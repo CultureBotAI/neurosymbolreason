@@ -1,224 +1,120 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code in this repository. `README.md` is the user-facing overview;
+this file keeps what an agent needs to change the code.
 
-## Project Overview
+## Project overview
 
-This repository implements neurosymbolic analogy reasoning on microbial knowledge graph embeddings. The core technique uses vector arithmetic to predict relationships between microbial taxa and their physical growth preferences:
+Neurosymbolic analogy reasoning on microbial knowledge-graph embeddings. Vector arithmetic
+predicts relationships between taxa and their physical growth preferences:
 
 ```
 query_taxon - physical_preference + opposite_physical_preference = predicted_taxon
 ```
 
-Example: `E. coli - aerobe + anaerobe = ?` finds taxa similar to E. coli but with anaerobic preferences.
+Example: `E. coli - aerobe + anaerobe = ?` finds taxa similar to E. coli but anaerobic.
 
-The system analyzes relationships across four physical trait types:
-- **Oxygen requirements**: aerobe ↔ anaerobe, facultative_anaerobe ↔ aerobe, microaerophile ↔ aerobe
-- **Salinity tolerance**: halophilic ↔ non_halophilic, moderately_halophilic ↔ non_halophilic
+Trait types and opposite pairs:
+- **Oxygen**: aerobe ↔ anaerobe, facultative_anaerobe ↔ aerobe, microaerophile ↔ aerobe
+- **Salinity**: halophilic ↔ non_halophilic, moderately_halophilic ↔ non_halophilic
 - **pH optimum**: high ↔ low, mid1 ↔ mid2
 - **Temperature optimum**: high ↔ low, mid1 ↔ mid4, mid2 ↔ mid3
 
-## Dependencies
+## Setup
 
-**Installation**:
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # pandas numpy scikit-learn matplotlib seaborn scipy
+pip install faiss-cpu annoy       # ultra-fast script only (faiss-gpu for GPU)
 ```
 
-Or install manually:
-```bash
-pip install pandas numpy scikit-learn matplotlib seaborn scipy
-```
+Python 3.7+ (tested with 3.10+).
 
-**For ultra-fast implementation** (optional):
-```bash
-pip install faiss-cpu annoy  # or faiss-gpu for GPU acceleration
-```
+## Three implementations
 
-**Python version**: Python 3.7+ (tested with 3.10+)
+| Script (class) | Technique | Speed | Use for |
+|---|---|---|---|
+| `analogy_reasoning.py` (`AnalogyReasoner`) | sklearn `cosine_similarity` baseline | ~5-10 queries/s | development, accuracy checks, small data |
+| `analogy_reasoning_optimized.py` (`OptimizedAnalogyReasoner`) | pre-normalised embeddings + dot product (5-10x), cached trait vectors (10-50x), pre-filtered targets (2-5x), optional float16 | ~50-150 queries/s | production, medium data (<1M nodes) |
+| `analogy_reasoning_ultra_fast.py` (`UltraFastAnalogyReasoner`) | approximate nearest neighbours, FAISS/Annoy (10-100x), optional float16 | ~500-2000 queries/s | >1M nodes, real-time use |
 
-## Architecture
+## Core API (`AnalogyReasoner`)
 
-### Three Implementations (Performance Tiers)
-
-The codebase provides three progressively optimized implementations:
-
-1. **`analogy_reasoning.py`** - Original baseline
-   - Standard sklearn cosine_similarity
-   - ~5-10 queries/second
-   - Use for: development, accuracy verification, small datasets
-
-2. **`analogy_reasoning_optimized.py`** - Production-ready
-   - Pre-normalized embeddings + dot product (5-10x speedup)
-   - Trait vector caching (10-50x speedup)
-   - Pre-filtering target indices (2-5x speedup)
-   - ~50-150 queries/second
-   - Use for: production workloads, medium datasets (<1M nodes)
-
-3. **`analogy_reasoning_ultra_fast.py`** - Large-scale
-   - Approximate Nearest Neighbors (FAISS/Annoy) (10-100x speedup)
-   - Optional float16 memory optimization
-   - ~500-2000 queries/second
-   - Use for: large datasets (>1M nodes), real-time applications
-   - Requires: `pip install faiss-cpu annoy`
-
-### Core Class: AnalogyReasoner
-
-The `AnalogyReasoner` class handles the complete pipeline:
-
-**Initialization**:
 ```python
 reasoner = AnalogyReasoner(
     embeddings_path="path/to/embeddings.tsv.gz",
-    data_dir="../",        # Directory with trait data files
-    output_dir="./"        # Where to save results
+    data_dir="../",      # trait data paths resolve against this
+    output_dir="./",     # results are written here
 )
 ```
 
-**Key Methods**:
-- `load_embeddings()`: Loads DeepWalk embeddings, creates embedding matrix
-- `load_trait_data()`: Loads oxygen, salinity, pH, temperature preference mappings
-- `get_taxa_with_traits()`: Returns taxa that have both embeddings and trait data
-- `perform_analogy_reasoning(query_taxon, trait_type, trait_value)`: Executes analogy
-  - Computes trait representative vectors (mean of all taxa with that trait)
-  - Performs vector arithmetic: `query - trait + opposite_trait`
-  - Finds top 10 closest nodes using cosine similarity
-  - Returns predictions with similarity scores and self-match baseline
-- `run_all_analogies()`: Batch processes all taxa-trait combinations
+- `load_embeddings()`: loads the DeepWalk embeddings into a matrix.
+- `load_trait_data_from_kg()`: what every `main()` uses. Takes trait edges from the newest
+  merged kg-microbe `merged-kg_nodes.tsv`/`merged-kg_edges.tsv` found on a list of HPC,
+  absolute and relative paths, and falls back to `load_trait_data()` when none is found.
+- `load_trait_data()`: loads oxygen, salinity, pH and temperature from the trait files below.
+- `get_taxa_with_traits()`: taxa that have both an embedding and trait data.
+- `perform_analogy_reasoning(query_taxon, trait_type, trait_value)`: builds each trait's
+  representative vector (mean of all taxa with that value), computes
+  `query - trait + opposite_trait`, and returns the 10 closest nodes by cosine similarity
+  with the self-match baseline.
+- `run_comprehensive_analysis()` (`..._optimized()` / `..._ultra_fast()` in the other
+  scripts): every taxon-trait combination.
 
-**Key Architectural Concepts**:
-- **Self-match score**: Similarity between original query taxon and analogy result vector. Serves as quality baseline - predictions should exceed this.
-- **Trait opposites mapping**: Dictionary defining opposite trait pairs (e.g., aerobe↔anaerobe)
-- **Trait representative vectors**: Mean embedding of all taxa with a given trait value
-- **Node filtering**: Results filtered to NCBITaxon:*, strain:*, ph_*, nacl_* nodes only
+Concepts:
+- **Self-match score**: similarity between the query taxon and the analogy result vector.
+  It is the quality baseline; a prediction is high-quality when its `similarity_score`
+  exceeds it.
+- **Node filtering**: results are limited to `NCBITaxon:*` and `strain:*` (organisms) and
+  `ph_*` and `nacl_*` (concept nodes for environmental conditions).
 
-## Data Dependencies
+## Data (not in the repository)
 
-**Note**: Data files are not included in this repository (excluded via .gitignore due to size). You must provide your own embedding and trait data files.
+Data files are gitignored for size; supply your own. Paths are relative to `data_dir`.
 
-The system requires embeddings and trait data files. Paths are relative to `data_dir`:
+- **Embeddings** (required): TSV.gz with a header; first column `node_id`, then the
+  dimensions (~1.55M nodes × 500, ~20 MB compressed). The analysis scripts' `main()` uses
+  `../output/DeepWalkSkipGramEnsmallen_degreenorm_embedding_500_2025-07-30_22_21_15.tsv.gz`;
+  `example_usage.py` still uses the 2025-04-07 build.
+- **Trait files** (`load_trait_data()`): oxygen `output/NCBITaxon_to_oxygen.tsv`, salinity
+  `taxa_media/NCBITaxon_to_salinity_v3.tsv`, pH `taxa_media/taxa_pH_opt_mapping_adjusted_v2.tsv`,
+  temperature `taxa_media/NCBITaxon_to_temp_opt_v2.tsv`.
 
-**Embeddings** (required):
-```
-output/DeepWalkSkipGramEnsmallen_degreenorm_embedding_500_2025-04-07_03_18_35.tsv.gz
-```
-- Format: TSV.gz with header, first column = node_id, remaining columns = embedding dimensions
-- ~1.55M nodes with 500-dimensional embeddings
-- File size: ~20MB compressed
+To change data paths, edit `load_trait_data()` or `load_trait_data_from_kg()`.
 
-**Trait Data Files** (paths relative to data_dir):
-- Oxygen: `output/NCBITaxon_to_oxygen.tsv`
-- Salinity: `taxa_media/NCBITaxon_to_salinity_v3.tsv`
-- pH: `taxa_media/taxa_pH_opt_mapping_adjusted_v2.tsv`
-- Temperature: `taxa_media/NCBITaxon_to_temp_opt_v2.tsv`
-
-When updating data paths, modify the path references in the `load_trait_data()` or `load_trait_data_from_kg()` methods.
-
-## Running the Code
-
-### Full Analysis Pipeline
-
-Run complete analogy reasoning on all taxa-trait combinations:
+## Running
 
 ```bash
-# Original implementation
-python analogy_reasoning.py
-
-# Optimized (recommended for most use cases)
-python analogy_reasoning_optimized.py
-
-# Ultra-fast (for large-scale analysis)
-# Requires: pip install faiss-cpu annoy
-python analogy_reasoning_ultra_fast.py
+python analogy_reasoning.py             # baseline
+python analogy_reasoning_optimized.py   # recommended for most use
+python analogy_reasoning_ultra_fast.py  # large-scale; needs faiss-cpu and annoy
+python example_usage.py                 # single queries: loading, reading predictions and self-match scores, checking a taxon has data
+python performance_benchmark.py         # similarity methods, filtering, memory, parallelism on this hardware
+python test_analogy_fix.py              # the analogy equation and self-match scoring
 ```
 
-**Runtime**: 10-30 minutes for original, faster for optimized versions
-**Memory**: 4-8GB for full embedding matrix
+A full run needs 4-8 GB of RAM for the embedding matrix and takes 10-30 min with the
+baseline, less with the optimized versions.
 
-**Output Files Generated**:
-- `analogy_reasoning_results.csv` - All query results with similarity scores
-- `high_quality_matches_detailed.csv` - Predictions above self-match threshold
-- `high_quality_matches_summary.json` - Summary statistics
-- `analysis_stats.json` - General statistics
-- `analogy_reasoning_analysis.png/pdf` - Visualization plots
-- `high_quality_matches_analysis.png/pdf` - High-quality match analysis
+Outputs land in `output_dir`, each name ending in the run timestamp; the optimized and
+ultra-fast scripts add `_optimized` / `_ultra_fast` to their names. The baseline writes
+`analogy_reasoning_results_*.csv` (all queries), `high_quality_matches_detailed_*.csv` and
+`high_quality_matches_summary_*.json` (predictions above self-match), `analysis_stats_*.json`,
+and `analogy_reasoning_analysis_*` / `high_quality_matches_analysis_*` plots (.png, .pdf).
 
-### Example/Interactive Usage
+Results CSV columns: `query_taxon` (NCBITaxon ID), `trait_type` (oxygen, salinity, ph_opt,
+temp_opt), `trait_value`, `opposite_trait`, `rank` (1-10), `predicted_taxon`,
+`similarity_score` (to the analogy vector), `self_match_score`, `above_self_match` (bool).
 
-For testing specific queries or understanding the API:
+## Development notes
 
-```bash
-python example_usage.py
-```
-
-This script demonstrates:
-- Loading data and initializing the reasoner
-- Running specific taxon-trait queries
-- Interpreting prediction results and self-match scores
-- Checking if specific taxa have required data
-
-### Performance Benchmarking
-
-Test different optimization strategies on your hardware:
-
-```bash
-python performance_benchmark.py
-```
-
-Tests: cosine similarity methods, filtering strategies, memory usage patterns, parallel processing
-
-### Testing
-
-```bash
-python test_analogy_fix.py
-```
-
-Tests specific analogy reasoning fixes and edge cases.
-
-## Development Notes
-
-### Modifying Trait Opposites
-
-To add or modify trait opposite mappings, edit the `base_trait_opposites` dictionary in `AnalogyReasoner.__init__()`. The system automatically computes quantitative trait opposites (high↔low) for pH, temperature, etc.
-
-### Performance Optimization Strategy
-
-When optimizing or debugging performance issues:
-
-1. Profile with `performance_benchmark.py` to identify bottlenecks
-2. For medium datasets, start with `analogy_reasoning_optimized.py`
-3. Only use ANN methods (ultra_fast) when dataset size demands it
-4. Key optimization techniques already implemented:
-   - Pre-normalization eliminates redundant norm calculations
-   - Trait vector caching avoids recomputation
-   - Pre-filtering reduces similarity computation scope
-   - See PERFORMANCE_OPTIMIZATION_GUIDE.md for detailed explanations
-
-### Understanding Results
-
-**CSV Structure**:
-- `query_taxon`: Original taxon NCBITaxon:* ID
-- `trait_type`: oxygen, salinity, ph_opt, or temp_opt
-- `trait_value`: Current trait value (e.g., "aerobe")
-- `opposite_trait`: Opposite trait used in analogy
-- `rank`: 1-10 ranking of prediction
-- `predicted_taxon`: Predicted node (NCBITaxon:*, strain:*, ph_*, nacl_*)
-- `similarity_score`: Cosine similarity to analogy result vector
-- `self_match_score`: Baseline similarity (query taxon vs analogy vector)
-- `above_self_match`: Boolean indicating prediction quality
-
-**Quality Interpretation**:
-- Predictions with `similarity_score > self_match_score` are high-quality
-- Self-match score represents how well the original taxon matches the analogy
-- Node types indicate different prediction meanings:
-  - NCBITaxon:/strain: - Biological organisms
-  - ph_*/nacl_* - Concept nodes representing environmental conditions
-
-### Adding New Physical Traits
-
-To extend the system with additional traits:
-
-1. Add trait data loading in `load_trait_data()` method
-2. Define trait opposites in `base_trait_opposites` (categorical) or add to `quantitative_traits` list
-3. Update the analogy reasoning loop in `run_all_analogies()` to include the new trait type
-4. Ensure trait data files follow the same TSV format: taxon_id\ttrait_value
+- **Trait opposites**: edit `base_trait_opposites` in `AnalogyReasoner.__init__()`.
+  Opposites for quantitative traits (high ↔ low for pH, temperature, ...) are computed
+  automatically.
+- **New trait**: load it in `load_trait_data()`; add its opposites to
+  `base_trait_opposites` (categorical) or the trait to `quantitative_traits`; make sure
+  `run_comprehensive_analysis()` covers the new trait type; keep the trait file format
+  `taxon_id<TAB>trait_value`.
+- **Performance**: profile with `performance_benchmark.py` first. For medium datasets start
+  with the optimized script; use the ANN (ultra-fast) script only when dataset size demands
+  it. Pre-normalisation, trait-vector caching and pre-filtering are already implemented;
+  `PERFORMANCE_OPTIMIZATION_GUIDE.md` explains them.
